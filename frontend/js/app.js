@@ -6,6 +6,7 @@ import { createCartLoad } from "./views/cart_load.js";
 import { createWarehouseBay } from "./views/warehouse_bay.js";
 import { createStubsBridge } from "./views/stubs_bridge.js";
 import { createAuditLog } from "./views/audit_log.js";
+import { createLockMonitor } from "./views/lock_monitor.js";
 import { createHandbook } from "./views/handbook.js";
 import { createLoadingDesk } from "./views/loading_desk.js";
 import { api, setToken, getToken } from "./api.js";
@@ -23,6 +24,7 @@ const tabs = [
   { id: "loading", label: "装窑明细" },
   { id: "handbook", label: "窑场手册" },
   { id: "audit", label: "操作审计" },
+  { id: "locks", label: "争用锁页" },
 ];
 
 createApp({
@@ -70,6 +72,7 @@ createApp({
         case "loading": return createLoadingDesk();
         case "handbook": return createHandbook();
         case "audit": return createAuditLog();
+        case "locks": return createLockMonitor();
         default: return createFiringBoard();
       }
     });

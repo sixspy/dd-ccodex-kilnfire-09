@@ -85,3 +85,45 @@ def require_holder(conn, lock_key: str, username: str) -> dict:
     if not holder or holder["holder"] != username:
         raise HTTPException(status_code=409, detail="未持锁不得写正式")
     return holder
+
+
+SCRAP_CUT_LOCK_KEY = "废品冲减互斥"
+# 持锁窗口须覆盖一次并发爆发：窗口内同键争用一律落败，防止无锁双成。
+# 正常串行的下一轮冲减在 TTL 后可重新抢占；进程崩溃残留行同由 TTL 自动失效。
+SCRAP_CUT_TTL_SECONDS = 10
+
+
+def try_acquire_scrap_mutex(conn, username: str) -> dict:
+    """占位键「废品冲减互斥」：同事务即时抢占。
+
+    甲路径专用——调用方须在同一连接/事务里完成废品签与货位正式吨冲减。
+    落败方只写 contention_traces 争用痕并抛 409，正式吨位禁写。
+    不与 /api/locks/acquire 的通用持锁流程交叉混写。
+    """
+    now = datetime.now(timezone.utc)
+    holder = db.one(conn, "SELECT * FROM lock_holders WHERE lock_key=?", (SCRAP_CUT_LOCK_KEY,))
+    if holder:
+        exp = holder.get("expires_at")
+        # 同账号并发也必须互斥：只认未过期持锁行，不按用户名放行（堵自我绕过）
+        if exp and datetime.fromisoformat(exp) > now:
+            conn.execute(
+                "INSERT INTO contention_traces(lock_key, actor, result, created_at) VALUES (?,?,?,?)",
+                (SCRAP_CUT_LOCK_KEY, username, "lost", now.isoformat()),
+            )
+            raise HTTPException(status_code=409, detail="废品冲减互斥：另一路正在冲减，本路只记争用痕")
+    gen = (holder["generation"] + 1) if holder else 1
+    expires = (now + timedelta(seconds=SCRAP_CUT_TTL_SECONDS)).isoformat()
+    conn.execute(
+        """
+        INSERT INTO lock_holders(lock_key, holder, generation, expires_at)
+        VALUES (?,?,?,?)
+        ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder,
+          generation=excluded.generation, expires_at=excluded.expires_at
+        """,
+        (SCRAP_CUT_LOCK_KEY, username, gen, expires),
+    )
+    conn.execute(
+        "INSERT INTO contention_traces(lock_key, actor, result, created_at) VALUES (?,?,?,?)",
+        (SCRAP_CUT_LOCK_KEY, username, "won", now.isoformat()),
+    )
+    return {"lock_key": SCRAP_CUT_LOCK_KEY, "holder": username, "generation": gen}

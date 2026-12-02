@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# kilnfire-09 并发双请求脚本：两路抢「废品冲减互斥」，禁止无锁双成。
+# 用法：scripts/race_kf_f09_cut
+# 起真实 uvicorn 进程（非 TestClient 进程内模拟），并发贴废品签，核验：
+#   1) 仅一路 200，其余 409；
+#   2) 货位正式吨只被冲减一次；
+#   3) contention_traces 上 won=1 / lost=N-1，落败方无吨位写。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+PORT="${KILNFIRE_RACE_PORT:-12699}"
+BASE="http://127.0.0.1:${PORT}"
+RACE_DB="$(mktemp -t kilnfire_race_XXXXXX).db"
+export KILNFIRE_DB="$RACE_DB"
+
+jsonfield() { "$PY" -c 'import sys,json; d=json.load(sys.stdin); print(d[sys.argv[1]])' "$1"; }
+
+echo "[race] DB=$RACE_DB PORT=$PORT"
+"$PY" -m uvicorn app:app --host 127.0.0.1 --port "$PORT" --log-level warning &
+SRV_PID=$!
+trap 'kill "$SRV_PID" 2>/dev/null || true; rm -f "$RACE_DB"' EXIT
+
+echo -n "[race] 等待服务就绪"
+for _ in $(seq 1 50); do
+  if curl -sf "$BASE/api/health" >/dev/null 2>&1; then echo " ok"; break; fi
+  echo -n "."; sleep 0.2
+done
+
+TOKEN="$(curl -sf -X POST "$BASE/api/login" -H 'Content-Type: application/json' \
+  -d '{"username":"chief","password":"kiln-demo"}' | jsonfield token)"
+AUTH=(-H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json')
+
+# 双空桩接通
+curl -sf -X POST "$BASE/api/stubs/thermo" "${AUTH[@]}" -d '{"connected": true, "last_temp_c": 800}' >/dev/null
+curl -sf -X POST "$BASE/api/stubs/humidity" "${AUTH[@]}" -d '{"connected": true, "rh_pct": 40}' >/dev/null
+
+# 建大底数货位
+curl -sf -X POST "$BASE/api/warehouse/bays" "${AUTH[@]}" \
+  -d '{"bay_code":"W-RACE","capacity":9999}' >/dev/null
+
+# 直接铺正式吨底数：一笔合格窑次入仓
+FID="$(curl -sf -X POST "$BASE/api/firings" "${AUTH[@]}" \
+  -d '{"kiln_id":1,"cart_id":3,"glaze_batch_id":1,"run_no":"F-RACE-BASE","target_peak_c":1250}' \
+  | jsonfield id)"
+for m in 0 60 180; do
+  curl -sf -X POST "$BASE/api/curves/$FID/points" "${AUTH[@]}" \
+    -d "{\"minute_offset\": $m, \"temp_c\": 1200}" >/dev/null
+done
+curl -sf -X POST "$BASE/api/locks/acquire" "${AUTH[@]}" -d '{"lock_key":"curve-seal","ttl_seconds":60}' >/dev/null
+curl -sf -X POST "$BASE/api/curves/$FID/seal" "${AUTH[@]}" -d '{"lock_key":"curve-seal"}' >/dev/null
+curl -sf -X POST "$BASE/api/locks/acquire" "${AUTH[@]}" -d '{"lock_key":"inspect-write","ttl_seconds":120}' >/dev/null
+BASE_LOT="$(curl -sf -X POST "$BASE/api/inspect" "${AUTH[@]}" \
+  -d "{\"firing_id\":$FID,\"grade\":\"合格\",\"qty\":500,\"mode\":\"formal\",\"lock_key\":\"inspect-write\"}" \
+  | jsonfield id)"
+curl -sf -X POST "$BASE/api/warehouse/puts" "${AUTH[@]}" \
+  -d "{\"inspect_lot_id\":$BASE_LOT,\"bay_code\":\"W-RACE\",\"qty\":500}" >/dev/null
+
+# 开 N 个已封存窑次供并发废品签
+N="${RACE_PARALLEL:-6}"
+FIDS=()
+for i in $(seq 1 "$N"); do
+  f="$(curl -sf -X POST "$BASE/api/firings" "${AUTH[@]}" \
+    -d "{\"kiln_id\":1,\"cart_id\":3,\"glaze_batch_id\":1,\"run_no\":\"F-RACE-S$i\",\"target_peak_c\":1250}" \
+    | jsonfield id)"
+  for m in 0 60 180; do
+    curl -sf -X POST "$BASE/api/curves/$f/points" "${AUTH[@]}" \
+      -d "{\"minute_offset\": $m, \"temp_c\": 1200}" >/dev/null
+  done
+  curl -sf -X POST "$BASE/api/locks/acquire" "${AUTH[@]}" -d '{"lock_key":"curve-seal","ttl_seconds":60}' >/dev/null
+  curl -sf -X POST "$BASE/api/curves/$f/seal" "${AUTH[@]}" -d '{"lock_key":"curve-seal"}' >/dev/null
+  FIDS+=("$f")
+done
+
+OUT_DIR="$(mktemp -d)"
+echo "[race] 并发 $N 路废品签同时打向占位键「废品冲减互斥」"
+pids=()
+i=0
+for f in "${FIDS[@]}"; do
+  i=$((i+1))
+  (
+    code="$(curl -s -o "$OUT_DIR/body_$i" -w '%{http_code}' -X POST "$BASE/api/inspect" "${AUTH[@]}" \
+      -d "{\"firing_id\":$f,\"grade\":\"废品\",\"qty\":10,\"mode\":\"formal\",\"lock_key\":\"inspect-write\",\"bay_code\":\"W-RACE\"}")"
+    echo "$code" > "$OUT_DIR/code_$i"
+  ) &
+  pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+
+WON=0; LOST=0
+for i in $(seq 1 "$N"); do
+  code="$(cat "$OUT_DIR/code_$i")"
+  echo "  路$i -> HTTP $code"
+  if [ "$code" = "200" ]; then WON=$((WON+1)); else LOST=$((LOST+1)); fi
+done
+
+BAY="$(curl -sf "$BASE/api/warehouse" "${AUTH[@]}")"
+FORMAL="$("$PY" -c 'import sys,json; b=[x for x in json.load(sys.stdin)["bays"] if x["bay_code"]=="W-RACE"][0]; print(b["formal_ton"])' <<< "$BAY")"
+SCRAP_T="$("$PY" -c 'import sys,json; b=[x for x in json.load(sys.stdin)["bays"] if x["bay_code"]=="W-RACE"][0]; print(b["scrap_ton"])' <<< "$BAY")"
+LOCKS="$(curl -sf "$BASE/api/locks" "${AUTH[@]}")"
+WON_TRACE="$("$PY" -c 'import sys,json; print(sum(1 for t in json.load(sys.stdin)["traces"] if t["lock_key"]=="废品冲减互斥" and t["result"]=="won"))' <<< "$LOCKS")"
+LOST_TRACE="$("$PY" -c 'import sys,json; print(sum(1 for t in json.load(sys.stdin)["traces"] if t["lock_key"]=="废品冲减互斥" and t["result"]=="lost"))' <<< "$LOCKS")"
+CUTS="$(curl -sf "$BASE/api/warehouse/scrap-cuts" "${AUTH[@]}" | "$PY" -c 'import sys,json; print(len(json.load(sys.stdin)["items"]))')"
+
+echo "[race] 成功路数=$WON 落败路数=$LOST | 正式吨=$FORMAL 废品吨=$SCRAP_T 冲减簿笔数=$CUTS | won痕=$WON_TRACE lost痕=$LOST_TRACE"
+rm -rf "$OUT_DIR"
+
+FAIL=0
+[ "$WON" -eq 1 ] || { echo "[race] FAIL: 无锁双成，成功路数=$WON（应为1）"; FAIL=1; }
+[ "$LOST" -eq $((N-1)) ] || { echo "[race] FAIL: 落败路数=$LOST（应为$((N-1))）"; FAIL=1; }
+[ "$(awk "BEGIN{print ($FORMAL==490)}")" = "1" ] || { echo "[race] FAIL: 正式吨=$FORMAL（应仅冲减一次为490）"; FAIL=1; }
+[ "$(awk "BEGIN{print ($SCRAP_T==10)}")" = "1" ] || { echo "[race] FAIL: 废品吨=$SCRAP_T（应为10）"; FAIL=1; }
+[ "$CUTS" = "1" ] || { echo "[race] FAIL: 冲减簿笔数=$CUTS（应为1）"; FAIL=1; }
+[ "$WON_TRACE" = "1" ] || { echo "[race] FAIL: won 争用痕=$WON_TRACE（应为1）"; FAIL=1; }
+[ "$LOST_TRACE" = "$((N-1))" ] || { echo "[race] FAIL: lost 争用痕=$LOST_TRACE（应为$((N-1))）"; FAIL=1; }
+
+if [ "$FAIL" -eq 0 ]; then
+  echo "[race] PASS: 占位键互斥成立，落败方仅记争用痕，正式吨位无脏写"
+else
+  exit 1
+fi

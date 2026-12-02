@@ -12,6 +12,8 @@ from backend import locks_svc
 
 router = APIRouter(prefix="/api/inspect", tags=["inspect"])
 
+SCRAP_GRADE = "废品"
+
 
 class InspectIn(BaseModel):
     firing_id: int
@@ -20,21 +22,25 @@ class InspectIn(BaseModel):
     note: str = ""
     lock_key: str = "inspect-write"
     mode: str = "formal"  # formal | shadow
+    bay_code: str | None = None  # 废品签冲减货位正式吨所需
 
 
 @router.get("")
 def list_lots(_user=Depends(auth.current_user)):
     conn = db.connect()
     try:
+        items = db.rows(
+            conn,
+            """
+            SELECT i.*, f.run_no, f.sealed
+            FROM inspect_lots i JOIN firings f ON f.id=i.firing_id
+            ORDER BY i.id DESC
+            """,
+        )
+        for it in items:
+            it["is_scrap"] = 1 if it["grade"] == SCRAP_GRADE else 0
         return {
-            "items": db.rows(
-                conn,
-                """
-                SELECT i.*, f.run_no, f.sealed
-                FROM inspect_lots i JOIN firings f ON f.id=i.firing_id
-                ORDER BY i.id DESC
-                """,
-            ),
+            "items": items,
             "shadow": db.rows(conn, "SELECT * FROM shadow_inspect ORDER BY id DESC LIMIT 50"),
         }
     finally:
@@ -67,6 +73,10 @@ def create_lot(body: InspectIn, user=Depends(auth.current_user)):
         seal = db.one(conn, "SELECT * FROM curve_seals WHERE firing_id=?", (body.firing_id,))
         if not seal:
             raise HTTPException(status_code=409, detail="缺少封存戳，账实不齐")
+
+        if body.grade == SCRAP_GRADE:
+            return _create_scrap_lot(conn, body, user, now)
+
         cur = conn.execute(
             """
             INSERT INTO inspect_lots(firing_id, grade, qty, aligned_seal, created_at, operator, note)
@@ -77,6 +87,78 @@ def create_lot(body: InspectIn, user=Depends(auth.current_user)):
         lid = cur.lastrowid
         db.audit(conn, user["username"], "inspect.formal", f"lot:{lid}", body.model_dump())
         conn.commit()
-        return db.one(conn, "SELECT * FROM inspect_lots WHERE id=?", (lid,))
+        row = db.one(conn, "SELECT * FROM inspect_lots WHERE id=?", (lid,))
+        row["is_scrap"] = 0
+        return row
     finally:
         conn.close()
+
+
+def _create_scrap_lot(conn, body, user, now: str) -> dict:
+    """甲路径：废品签 + 货位正式吨冲减同事务，独立占位键串行化。"""
+    if not body.bay_code:
+        raise HTTPException(status_code=400, detail="废品签必须指定冲减货位 bay_code")
+    # 先前的校验 SELECT 已在本连接开启延迟读事务并占住快照；先结束它，
+    # 再以 IMMEDIATE 开全新写事务：拿到数据库写锁后读到的 holder 必为最新已提交态
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            locks_svc.try_acquire_scrap_mutex(conn, user["username"])
+        except HTTPException:
+            # 落败：只留争用痕即提交，检选行与正式吨位禁写
+            conn.commit()
+            raise
+        bay = db.one(conn, "SELECT * FROM warehouse_slots WHERE bay_code=?", (body.bay_code,))
+        if not bay:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="冲减货位不存在")
+        if bay["formal_ton"] - body.qty < 0:
+            conn.rollback()
+            raise HTTPException(status_code=409, detail="废品冲减后货位正式吨为负，整笔拒绝")
+        cur = conn.execute(
+            """
+            INSERT INTO inspect_lots(firing_id, grade, qty, aligned_seal, created_at, operator, note)
+            VALUES (?,?,?,1,?,?,?)
+            """,
+            (body.firing_id, body.grade, body.qty, now, user["username"], body.note),
+        )
+        lid = cur.lastrowid
+        conn.execute(
+            "UPDATE warehouse_slots SET formal_ton=formal_ton-?, scrap_ton=scrap_ton+? WHERE bay_code=?",
+            (body.qty, body.qty, body.bay_code),
+        )
+        conn.execute(
+            """
+            INSERT INTO scrap_cut_ledger(inspect_lot_id, firing_id, bay_code, cut_qty,
+              lock_key, created_at, operator)
+            VALUES (?,?,?,?,?,?,?)
+            """,
+            (
+                lid,
+                body.firing_id,
+                body.bay_code,
+                body.qty,
+                locks_svc.SCRAP_CUT_LOCK_KEY,
+                now,
+                user["username"],
+            ),
+        )
+        db.audit(conn, user["username"], "inspect.formal", f"lot:{lid}", body.model_dump())
+        db.audit(
+            conn,
+            user["username"],
+            "warehouse.scrap_cut",
+            f"bay:{body.bay_code}",
+            {"inspect_lot_id": lid, "firing_id": body.firing_id, "cut_qty": body.qty},
+        )
+        # 占位键跨事务持有至 TTL：同窗口并发路读得到持锁人而落败，杜绝无锁双成
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    row = db.one(conn, "SELECT * FROM inspect_lots WHERE id=?", (lid,))
+    row["is_scrap"] = 1
+    return row

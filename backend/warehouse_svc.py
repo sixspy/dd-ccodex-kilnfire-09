@@ -34,12 +34,22 @@ def overview(_user=Depends(auth.current_user)):
         conn.close()
 
 
+@router.get("/scrap-cuts")
+def scrap_cuts(_user=Depends(auth.current_user)):
+    """废品冲减簿（只读）：废品签与货位正式吨冲减逐笔可追。"""
+    conn = db.connect()
+    try:
+        return {"items": db.rows(conn, "SELECT * FROM scrap_cut_ledger ORDER BY id DESC LIMIT 100")}
+    finally:
+        conn.close()
+
+
 @router.post("/bays")
 def create_bay(body: BayIn, user=Depends(auth.current_user)):
     conn = db.connect()
     try:
         cur = conn.execute(
-            "INSERT INTO warehouse_slots(bay_code, capacity, used) VALUES (?,?,0)",
+            "INSERT INTO warehouse_slots(bay_code, capacity, used, formal_ton, scrap_ton) VALUES (?,?,0,0,0)",
             (body.bay_code, body.capacity),
         )
         db.audit(conn, user["username"], "warehouse.bay", f"bay:{body.bay_code}", body.model_dump())
@@ -58,6 +68,9 @@ def put_stock(body: PutIn, user=Depends(auth.current_user)):
             raise HTTPException(status_code=404, detail="检选批次不存在")
         if not lot["aligned_seal"]:
             raise HTTPException(status_code=409, detail="未对齐封存的检选禁止入仓")
+        if lot["grade"] == "废品":
+            # 废品签只允许冲减正式吨，禁止映成有效成品入仓（堵假绿）
+            raise HTTPException(status_code=409, detail="废品签批次禁止按成品入仓，须走废品冲减")
         bay = db.one(conn, "SELECT * FROM warehouse_slots WHERE bay_code=?", (body.bay_code,))
         if not bay:
             raise HTTPException(status_code=404, detail="货位不存在")
@@ -65,12 +78,12 @@ def put_stock(body: PutIn, user=Depends(auth.current_user)):
             raise HTTPException(status_code=409, detail="货位容量不足")
         now = datetime.now(timezone.utc).isoformat()
         conn.execute(
-            "INSERT INTO warehouse_puts(inspect_lot_id, bay_code, qty, created_at) VALUES (?,?,?,?)",
+            "INSERT INTO warehouse_puts(inspect_lot_id, bay_code, qty, is_scrap, created_at) VALUES (?,?,?,0,?)",
             (body.inspect_lot_id, body.bay_code, body.qty, now),
         )
         conn.execute(
-            "UPDATE warehouse_slots SET used=used+? WHERE bay_code=?",
-            (body.qty, body.bay_code),
+            "UPDATE warehouse_slots SET used=used+?, formal_ton=formal_ton+? WHERE bay_code=?",
+            (body.qty, body.qty, body.bay_code),
         )
         db.audit(conn, user["username"], "warehouse.put", f"bay:{body.bay_code}", body.model_dump())
         conn.commit()

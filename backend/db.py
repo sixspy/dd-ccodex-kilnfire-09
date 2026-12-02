@@ -22,9 +22,11 @@ def db_path() -> Path:
 def connect() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # 写串行：并发写在锁等待期内阻塞而非立刻 SQLITE_BUSY，配合占位键做互斥
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -105,14 +107,27 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
           id INTEGER PRIMARY KEY,
           bay_code TEXT UNIQUE NOT NULL,
           capacity INTEGER NOT NULL,
-          used INTEGER NOT NULL DEFAULT 0
+          used INTEGER NOT NULL DEFAULT 0,
+          formal_ton REAL NOT NULL DEFAULT 0,
+          scrap_ton REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS warehouse_puts (
           id INTEGER PRIMARY KEY,
           inspect_lot_id INTEGER NOT NULL REFERENCES inspect_lots(id),
           bay_code TEXT NOT NULL,
           qty INTEGER NOT NULL,
+          is_scrap INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS scrap_cut_ledger (
+          id INTEGER PRIMARY KEY,
+          inspect_lot_id INTEGER NOT NULL REFERENCES inspect_lots(id),
+          firing_id INTEGER NOT NULL REFERENCES firings(id),
+          bay_code TEXT NOT NULL,
+          cut_qty REAL NOT NULL,
+          lock_key TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          operator TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS lock_holders (
           lock_key TEXT PRIMARY KEY,
@@ -163,9 +178,34 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
         );
         """
     )
+    _migrate(c)
     c.commit()
     if own:
         c.close()
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """存量库补列/补表，幂等。"""
+    slot_cols = {r[1] for r in c.execute("PRAGMA table_info(warehouse_slots)")}
+    if slot_cols and "formal_ton" not in slot_cols:
+        c.execute("ALTER TABLE warehouse_slots ADD COLUMN formal_ton REAL NOT NULL DEFAULT 0")
+    if slot_cols and "scrap_ton" not in slot_cols:
+        c.execute("ALTER TABLE warehouse_slots ADD COLUMN scrap_ton REAL NOT NULL DEFAULT 0")
+    put_cols = {r[1] for r in c.execute("PRAGMA table_info(warehouse_puts)")}
+    if put_cols and "is_scrap" not in put_cols:
+        c.execute("ALTER TABLE warehouse_puts ADD COLUMN is_scrap INTEGER NOT NULL DEFAULT 0")
+    # 存量货位：历史成品占用回填为正式吨底数（废品从未允许入仓，used 全为成品）
+    c.execute(
+        """
+        UPDATE warehouse_slots
+        SET formal_ton = (
+          SELECT COALESCE(SUM(qty), 0) FROM warehouse_puts
+          WHERE warehouse_puts.bay_code = warehouse_slots.bay_code
+            AND warehouse_puts.is_scrap = 0
+        )
+        WHERE formal_ton = 0 AND used > 0
+        """
+    )
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
